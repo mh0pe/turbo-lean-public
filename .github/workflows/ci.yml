@@ -1044,7 +1044,7 @@ jobs:
   # I1: GC + .tlpack export, cache save & rolling Pre-Release push run ONLY on push to refs/heads/main in lfglabs-dev/turbo-lean strictly after green self-verify-ci + self-verify-pr.
   publish-tlpack:
     needs: [impact, build-core, self-verify-ci, self-verify-pr]
-    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.impact.outputs.run_lean_build == 'true' && (github.repository == 'lfglabs-dev/turbo-lean' || vars.TURBO_LEAN_PUBLISH_RELEASE_CACHE == 'true') && github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Publish Portable CAS Bundle (.tlpack, main push only)
     permissions:
       id-token: write
@@ -1124,14 +1124,16 @@ jobs:
 
       - name: Publish Lean module cache and rolling release (main push only)
         env:
-          LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
+          LEANCI_CACHE_PROXY_URL: ${{ github.repository == 'lfglabs-dev/turbo-lean' && 'https://cas.lean.ci' || vars.TURBO_LEAN_CAS_URL }}
           LEANCI_CACHE_PROXY_TOKEN: ""
           TURBO_LEAN_REMOTE_TOKEN: ""
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           ./target/release/turbo-lean --json cache push --project-dir lean --tag turbo-lean-cache --keep 5 | tee "$RUNNER_TEMP/publication.json"
-          jq -e '.cas.modules > 0 and .cas.blobs > 0' "$RUNNER_TEMP/publication.json" >/dev/null
+          if [ -n "${LEANCI_CACHE_PROXY_URL:-}" ]; then
+            jq -e '.cas.modules > 0 and .cas.blobs > 0' "$RUNNER_TEMP/publication.json" >/dev/null
+          fi
 
   # Apple Silicon prebuilt CLI. Main push only, parallel to the Linux legs and not in the `verify`
   # roll-up. Its artifact is published by `publish-darwin`, not `publish-binaries`, so a macOS
@@ -1376,6 +1378,7 @@ jobs:
           RES_SELF_VERIFY_PR: ${{ needs.self-verify-pr.result }}
           RES_DOGFOOD_VERIFY: ${{ needs.dogfood-verify.result }}
           RES_PUBLISH_TLPACK: ${{ needs.publish-tlpack.result }}
+          PUBLISH_RELEASE_CACHE: ${{ vars.TURBO_LEAN_PUBLISH_RELEASE_CACHE }}
         run: |
           set -euo pipefail
           FAILED=0
@@ -1399,7 +1402,7 @@ jobs:
             fi
           done
           echo "  publish-tlpack:${RES_PUBLISH_TLPACK}"
-          if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if { [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] || [ "${PUBLISH_RELEASE_CACHE:-}" = "true" ]; } && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             if [ "$RES_PUBLISH_TLPACK" != "success" ]; then
               FAILED=1
             fi

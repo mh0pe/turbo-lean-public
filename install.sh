@@ -48,7 +48,7 @@ main() {
   got=$(sha256 "$tmp/$name.tar.gz")
   [ "$got" = "$want" ] || die "SHA-256 mismatch for $name.tar.gz (expected $want, got $got); nothing installed. Retry in a minute if a release is publishing."
 
-  if command -v gh >/dev/null 2>&1 && gh attestation verify "$tmp/$name.tar.gz" --repo "$repo"; then
+  if command -v gh >/dev/null 2>&1 && { [ "${TURBO_LEAN_REQUIRE_ATTESTATION:-0}" = 1 ] || gh auth status >/dev/null 2>&1; } && gh attestation verify "$tmp/$name.tar.gz" --repo "$repo"; then
     echo "Verified build provenance for $repo"
   elif [ "${TURBO_LEAN_REQUIRE_ATTESTATION:-0}" = 1 ]; then
     die "could not verify build provenance with gh attestation verify; nothing installed"

@@ -532,6 +532,395 @@ fn resolve_git_dirs_no_exec(dir: &Path) -> Option<GitDirPaths> {
     Some(GitDirPaths { gitdir, commondir })
 }
 
+/// Self-contained FIPS-180-4 SHA-1 digest (avoids adding a `sha1` crate / editing `Cargo.lock`).
+pub(crate) fn sha1_bytes(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x67452301;
+    let mut h1: u32 = 0xefcdab89;
+    let mut h2: u32 = 0x98badcfe;
+    let mut h3: u32 = 0x10325476;
+    let mut h4: u32 = 0xc3d2e1f0;
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32),
+                _ => (b ^ c ^ d, 0xca62c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, h) in [h0, h1, h2, h3, h4].into_iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&h.to_be_bytes());
+    }
+    out
+}
+
+fn sha1_git_blob_bytes(content: &[u8]) -> [u8; 20] {
+    let header = format!("blob {}\0", content.len());
+    let mut buf = Vec::with_capacity(header.len() + content.len());
+    buf.extend_from_slice(header.as_bytes());
+    buf.extend_from_slice(content);
+    sha1_bytes(&buf)
+}
+
+fn is_hex40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_git_ref_no_exec(
+    gitdir: &Path,
+    commondir: &Path,
+    refname: &str,
+    depth: usize,
+) -> Option<String> {
+    if depth >= 8 {
+        return None;
+    }
+    let ref_rel = Path::new(refname);
+    if ref_rel.is_absolute()
+        || ref_rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    for base in [gitdir, commondir] {
+        let p = base.join(ref_rel);
+        if p.is_file() {
+            let txt = fs::read_to_string(&p).ok()?;
+            let t = txt.trim();
+            if is_hex40(t) {
+                return Some(t.to_ascii_lowercase());
+            }
+            if let Some(target) = t.strip_prefix("ref:").map(str::trim) {
+                return resolve_git_ref_no_exec(gitdir, commondir, target, depth + 1);
+            }
+            return None;
+        }
+    }
+    let packed = commondir.join("packed-refs");
+    if packed.is_file() {
+        let txt = fs::read_to_string(&packed).ok()?;
+        for line in txt.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with('^') {
+                continue;
+            }
+            if let Some((oid, name)) = t.split_once(' ') {
+                if name.trim() == refname && is_hex40(oid.trim()) {
+                    return Some(oid.trim().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_head_oid_no_exec(gitdir: &Path, commondir: &Path) -> Option<String> {
+    let head = fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let t = head.trim();
+    if is_hex40(t) {
+        return Some(t.to_ascii_lowercase());
+    }
+    let refname = t.strip_prefix("ref:")?.trim();
+    resolve_git_ref_no_exec(gitdir, commondir, refname, 0)
+}
+
+fn git_config_check_no_exec(commondir: &Path) -> Option<bool> {
+    let cfg_path = commondir.join("config");
+    let txt = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let mut filemode = true;
+    let mut section = String::new();
+    for line in txt.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            section = t[1..t.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_ascii_lowercase();
+            if section == "extensions" && key == "objectformat" && val != "sha1" {
+                return None;
+            }
+            if section == "core" && key == "filemode" && val == "false" {
+                filemode = false;
+            }
+        }
+    }
+    Some(filemode)
+}
+
+/// Pure-Rust read-only `.git/index` cleanliness check (no `git` subprocess).
+///
+/// Returns:
+/// - `Some(Some(head_oid))`: checkout is proven clean at `head_oid` (40-hex lowercase).
+/// - `Some(None)`: checkout is proven dirty, mismatched, or has a disallowed gitlink.
+/// - `None`: unsupported index/config or untracked file encountered — caller should fall back to
+///   `git_readonly_checkout` (e.g. for `.gitignore` evaluation, index v4, conflicts, sha256).
+pub(crate) fn verify_clean_git_checkout_no_exec<F>(
+    repo: &Path,
+    expected_rev: Option<&str>,
+    allowed_untracked_build_dir: Option<&Path>,
+    mut touches_lean_gitlink: F,
+) -> Option<Option<String>>
+where
+    F: FnMut(&Path) -> bool,
+{
+    let canon_repo = repo.canonicalize().ok()?;
+    let (toplevel, gitdir, commondir) = resolve_repo_toplevel_and_gitdirs_no_exec(&canon_repo)?;
+    if toplevel.canonicalize().ok().as_ref() != Some(&canon_repo) {
+        return None;
+    }
+    let filemode = git_config_check_no_exec(&commondir)?;
+    let head = resolve_head_oid_no_exec(&gitdir, &commondir)?;
+    if let Some(exp) = expected_rev {
+        if !head.eq_ignore_ascii_case(exp.trim()) {
+            return Some(None);
+        }
+    }
+    let index_path = gitdir.join("index");
+    let index_meta = fs::symlink_metadata(&index_path).ok()?;
+    if !index_meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let index_mtime_sec = {
+        use std::os::unix::fs::MetadataExt;
+        index_meta.mtime()
+    };
+    #[cfg(not(unix))]
+    let index_mtime_sec: i64 = 0;
+
+    let bytes = fs::read(&index_path).ok()?;
+    if bytes.len() < 32 || &bytes[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let entry_count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let payload_end = bytes.len() - 20;
+    if sha1_bytes(&bytes[..payload_end]) != bytes[payload_end..] {
+        return None;
+    }
+
+    let mut off = 12usize;
+    let mut tracked_files: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::with_capacity(entry_count);
+    let mut allowed_gitlinks: Vec<PathBuf> = Vec::new();
+    let be_u32 = |buf: &[u8], i: usize| -> Option<u32> {
+        let s = buf.get(i..i + 4)?;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let be_u16 = |buf: &[u8], i: usize| -> Option<u16> {
+        let s = buf.get(i..i + 2)?;
+        Some(u16::from_be_bytes([s[0], s[1]]))
+    };
+
+    for _ in 0..entry_count {
+        let entry_start = off;
+        if entry_start + 62 > payload_end {
+            return None;
+        }
+        let ctime_sec = be_u32(&bytes, entry_start)? as i64;
+        let ctime_nsec = be_u32(&bytes, entry_start + 4)? as i64;
+        let mtime_sec = be_u32(&bytes, entry_start + 8)? as i64;
+        let mtime_nsec = be_u32(&bytes, entry_start + 12)? as i64;
+        let dev = be_u32(&bytes, entry_start + 16)? as u64;
+        let ino = be_u32(&bytes, entry_start + 20)? as u64;
+        let mode = be_u32(&bytes, entry_start + 24)?;
+        let size = be_u32(&bytes, entry_start + 36)? as u64;
+        let oid = &bytes[entry_start + 40..entry_start + 60];
+        let flags = be_u16(&bytes, entry_start + 60)?;
+        let stage = (flags >> 12) & 0x3;
+        if stage != 0 {
+            return None;
+        }
+        let mut cursor = entry_start + 62;
+        if version == 3 && (flags & 0x4000) != 0 {
+            let ext_flags = be_u16(&bytes, cursor)?;
+            // Skip-worktree (0x4000) or intent-to-add (0x2000): defer to git.
+            if (ext_flags & (0x2000 | 0x4000)) != 0 {
+                return None;
+            }
+            cursor += 2;
+        }
+        let name_end = bytes[cursor..payload_end]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|rel| cursor + rel)?;
+        let rel_str = std::str::from_utf8(&bytes[cursor..name_end]).ok()?;
+        let rel = PathBuf::from(rel_str);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        // Index entries are NUL-terminated and padded to an 8-byte boundary from entry_start.
+        let consumed = (name_end - entry_start) + 1;
+        let padded = (consumed + 7) & !7;
+        off = entry_start + padded;
+        if off > payload_end {
+            return None;
+        }
+
+        if mode == 0o160000 {
+            if touches_lean_gitlink(&rel) {
+                return Some(None);
+            }
+            allowed_gitlinks.push(rel);
+            continue;
+        }
+        if !matches!(mode, 0o100644 | 0o100755 | 0o120000) {
+            return None;
+        }
+        // Reject intermediate symlinks in path components.
+        let mut cur = canon_repo.clone();
+        let comps: Vec<_> = rel.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            cur.push(comp);
+            let meta = match fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(_) => return Some(None),
+            };
+            if idx + 1 < comps.len() && !meta.file_type().is_dir() {
+                return Some(None);
+            }
+            if idx + 1 == comps.len() {
+                if mode == 0o120000 {
+                    if !meta.file_type().is_symlink() {
+                        return Some(None);
+                    }
+                    let target = fs::read_link(&cur).ok()?;
+                    #[cfg(unix)]
+                    let tbytes = {
+                        use std::os::unix::ffi::OsStrExt;
+                        target.as_os_str().as_bytes()
+                    };
+                    #[cfg(not(unix))]
+                    let tbytes = target.to_string_lossy().as_bytes().to_vec();
+                    if sha1_git_blob_bytes(tbytes) != oid {
+                        return Some(None);
+                    }
+                } else {
+                    if !meta.file_type().is_file() {
+                        return Some(None);
+                    }
+                    #[cfg(unix)]
+                    let stat_ok = {
+                        use std::os::unix::fs::PermissionsExt;
+                        use std::os::unix::fs::MetadataExt;
+                        if filemode {
+                            let is_exec = (meta.permissions().mode() & 0o100) != 0;
+                            let want_exec = mode == 0o100755;
+                            if is_exec != want_exec {
+                                return Some(None);
+                            }
+                        }
+                        meta.len() == size
+                            && (meta.dev() as u32) as u64 == dev
+                            && (meta.ino() as u32) as u64 == ino
+                            && meta.mtime() == mtime_sec
+                            && meta.mtime_nsec() == mtime_nsec
+                            && meta.ctime() == ctime_sec
+                            && meta.ctime_nsec() == ctime_nsec
+                            && mtime_sec < index_mtime_sec
+                    };
+                    #[cfg(not(unix))]
+                    let stat_ok = false;
+                    if !stat_ok {
+                        let content = fs::read(&cur).ok()?;
+                        if sha1_git_blob_bytes(&content) != oid {
+                            return Some(None);
+                        }
+                    }
+                }
+            }
+        }
+        tracked_files.insert(rel);
+    }
+
+    // Walk working tree; any unexpected untracked file falls back to `git_readonly_checkout` so
+    // `.gitignore` rules are handled accurately without ever false-accepting dirty trees.
+    let mut stack = vec![canon_repo.clone()];
+    while let Some(dir) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        for entry in rd {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let rel = path.strip_prefix(&canon_repo).ok()?.to_path_buf();
+            if rel == Path::new(".git") {
+                continue;
+            }
+            if allowed_gitlinks.iter().any(|g| rel == *g || rel.starts_with(g)) {
+                continue;
+            }
+            let ft = entry.file_type().ok()?;
+            if ft.is_dir() {
+                stack.push(path);
+            } else if tracked_files.contains(&rel) {
+                continue;
+            } else if !ft.is_symlink()
+                && allowed_untracked_build_dir.is_some_and(|bd| rel.starts_with(bd))
+                && rel.extension().and_then(|e| e.to_str()) != Some("lean")
+            {
+                continue;
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(Some(head))
+}
+
 /// Parse combined `git config --null --show-origin --get-regexp '^(filter\..*\.(process|smudge|clean|required)|include\.path|includeif\..+\.path)$'`
 /// output in a single subprocess into `(filter_keys, optional_include_paths_if_memo_safe)`.
 /// If ANY entry comes from a non-`file:` origin or uses a `~/` include path, returns
@@ -2118,6 +2507,71 @@ fn p4_h1_mutants_g1_to_g7_git_filter_dedup_fail_closed() -> Result<()> {
             "G7: monotonic filter keys must survive invalidation"
         );
 
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&root);
+    res
+}
+
+#[cfg(test)]
+#[test]
+fn test_verify_clean_git_checkout_no_exec_clean_and_dirty() -> Result<()> {
+    // FIPS-180-4 SHA-1 test vector for "abc".
+    let abc = sha1_bytes(b"abc");
+    let abc_hex: String = abc.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(abc_hex, "a9993e364706816aba3e25717850c26c9cd0d89d");
+
+    let root = std::env::temp_dir().join(format!(
+        "turbo-git-noexec-{}-{}",
+        std::process::id(),
+        crate::pack::next_tmp_id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root)?;
+    let run_git = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@invalid")
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let res = (|| -> Result<()> {
+        run_git(&["init", "--quiet", "-b", "main"])?;
+        fs::write(root.join("A.lean"), "def x := 1\n")?;
+        run_git(&["add", "A.lean"])?;
+        run_git(&["commit", "--quiet", "-m", "init"])?;
+        let head = run_git(&["rev-parse", "HEAD"])?;
+
+        // Clean checkout at matching HEAD.
+        let clean = verify_clean_git_checkout_no_exec(&root, Some(&head), None, |_| true);
+        assert_eq!(clean, Some(Some(head.clone())));
+
+        // Mismatched expected_rev fails closed.
+        let bad_rev = "0".repeat(40);
+        let mismatch = verify_clean_git_checkout_no_exec(&root, Some(&bad_rev), None, |_| true);
+        assert_eq!(mismatch, Some(None));
+
+        // Modifying tracked file bytes (even with identical length) is detected as dirty.
+        fs::write(root.join("A.lean"), "def x := 2\n")?;
+        let dirty = verify_clean_git_checkout_no_exec(&root, Some(&head), None, |_| true);
+        assert_eq!(dirty, Some(None));
+
+        // Restoring content returns clean again.
+        fs::write(root.join("A.lean"), "def x := 1\n")?;
+        let restored = verify_clean_git_checkout_no_exec(&root, Some(&head), None, |_| true);
+        assert_eq!(restored, Some(Some(head)));
         Ok(())
     })();
     let _ = fs::remove_dir_all(&root);
