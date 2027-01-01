@@ -2934,6 +2934,60 @@ pub(crate) fn package_gitlink_touches_lean(rel: &Path, pkg: &PackageConfig) -> b
     false
 }
 
+/// Resolves a clean checkout's exact 40-hex `HEAD` OID without executing `git` when possible
+/// (used under `TURBO_LEAN_PIN_FREE=1` when `lake-manifest.json` carries a non-40-hex ref).
+pub(crate) fn resolve_clean_git_head_oid(
+    pkg_root: &Path,
+    pkg_opt: Option<&PackageConfig>,
+) -> Option<String> {
+    let canon = canonicalize_dir_cached(pkg_root)?;
+    if !canon.join(".git").exists() {
+        return None;
+    }
+    let build_dir_rel: Option<PathBuf> = pkg_opt.and_then(|pkg| {
+        let mut norm = PathBuf::new();
+        for comp in pkg.build_dir.components() {
+            match comp {
+                std::path::Component::Normal(c) => norm.push(c),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        (!norm.as_os_str().is_empty()).then_some(norm)
+    });
+    if let Some(res) = crate::trusted_tools::verify_clean_git_checkout_no_exec(
+        &canon,
+        None,
+        build_dir_rel.as_deref(),
+        |rel| pkg_opt.is_none_or(|pkg| package_gitlink_touches_lean(rel, pkg)),
+    ) {
+        return res;
+    }
+    let mut rev_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
+    let rev_out = rev_cmd
+        .args([
+            "--no-optional-locks",
+            "-C",
+            &canon.to_string_lossy(),
+            "rev-parse",
+            "HEAD",
+        ])
+        .output()
+        .ok()?;
+    if !rev_out.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&rev_out.stdout).trim().to_ascii_lowercase();
+    if oid.len() == 40
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        && is_clean_pinned_git_checkout(&canon, &oid, pkg_opt)
+    {
+        Some(oid)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn is_clean_pinned_git_checkout(
     pkg_root: &Path,
     expected_rev: &str,
@@ -2970,7 +3024,26 @@ pub(crate) fn is_clean_pinned_git_checkout(
             }
         }
     }
+    let build_dir_rel: Option<PathBuf> = pkg_opt.and_then(|pkg| {
+        let mut norm = PathBuf::new();
+        for comp in pkg.build_dir.components() {
+            match comp {
+                std::path::Component::Normal(c) => norm.push(c),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        (!norm.as_os_str().is_empty()).then_some(norm)
+    });
     let computed = (|| -> Option<bool> {
+        if let Some(res) = crate::trusted_tools::verify_clean_git_checkout_no_exec(
+            &canon,
+            Some(expected),
+            build_dir_rel.as_deref(),
+            |rel| pkg_opt.is_none_or(|pkg| package_gitlink_touches_lean(rel, pkg)),
+        ) {
+            return Some(res.is_some());
+        }
         let mut allowed_gitlinks: Vec<PathBuf> = Vec::new();
         if crate::trusted_tools::reject_gitlinks_readonly(
             &canon,

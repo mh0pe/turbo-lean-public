@@ -273,8 +273,15 @@ pub(crate) fn dep_cone_keys(cfg: &ProjectConfig) -> BTreeMap<PathBuf, DepConeKey
         }
         let res = (|| {
             let pkg = *by_name.get(name)?;
-            let rev =
-                manifest_pinned_git_rev_for_pkg(cfg, &pkg.name, &pkg.base_name, &pkg.pkg_root)?;
+            let rev_owned: String;
+            let rev = match manifest_pinned_git_rev_for_pkg(cfg, &pkg.name, &pkg.base_name, &pkg.pkg_root) {
+                Some(r) if is_git_rev(r) => r,
+                _ if crate::kernel::pin_free_enabled() => {
+                    rev_owned = resolve_clean_git_head_oid(&pkg.pkg_root, Some(pkg))?;
+                    rev_owned.as_str()
+                }
+                _ => return None,
+            };
             if !is_git_rev(rev) || cfg.lean_githash.trim().is_empty() {
                 return None;
             }

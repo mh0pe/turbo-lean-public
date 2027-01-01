@@ -1,0 +1,174 @@
+name: Publish PastaLean CAS Bundles
+
+on:
+  workflow_dispatch:
+    inputs:
+      pastalean_repo:
+        description: "PastaLean GitHub repository (owner/repo)"
+        required: false
+        default: "siddhartha-gadgil/PastaLean"
+      pastalean_ref:
+        description: "PastaLean branch, tag, or commit to build"
+        required: false
+        default: "master"
+      release_tag:
+        description: "GitHub Release tag for portable CAS + TLCP v1 dep-cone bundles"
+        required: false
+        default: "pastalean-cas-cache"
+      targets:
+        description: "Space-separated Lake targets to build and audit"
+        required: false
+        default: "TypeInfer PastaLean Libraries PALC py2lean typeinfer"
+
+permissions:
+  contents: write
+
+jobs:
+  publish-pastalean-cas:
+    name: Build & publish PastaLean CAS + dep-cone bundles
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TURBO_LEAN_HOME: ${{ github.workspace }}/.turbo-cache
+      TURBO_LEAN_PIN_FREE: "1"
+    steps:
+      - name: Checkout turbo-lean
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install host prerequisites (zstd, bubblewrap)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd bubblewrap
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "stable"
+
+      - name: Setup Lean 4 toolchain for turbo-lean
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
+          [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan
+          "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
+          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
+
+      - name: Build turbo-lean Lean runtime and CLI
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.elan/bin:$PATH"
+          (cd lean && LEAN_NUM_THREADS=2 lake build || LEAN_NUM_THREADS=1 lake build)
+          cargo build --release --locked
+          echo "${GITHUB_WORKSPACE}/target/release" >> "$GITHUB_PATH"
+
+      - name: Checkout PastaLean
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.pastalean_repo }}
+          ref: ${{ inputs.pastalean_ref }}
+          path: pastalean
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Install PastaLean Lean toolchain
+        run: |
+          set -euo pipefail
+          PL_TC="$(tr -d '[:space:]' < pastalean/lean-toolchain)"
+          "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$PL_TC" || "$HOME/.elan/bin/elan" toolchain install "$PL_TC"
+          (cd pastalean && "$HOME/.elan/bin/lean" --version)
+
+      - name: Ensure pastalean/turbo-lean.toml exists
+        run: |
+          if [ ! -f pastalean/turbo-lean.toml ]; then
+            cat > pastalean/turbo-lean.toml <<'EOF'
+          [project]
+          exclude = ["docs", "docbuild", "FFI", "cp_harness"]
+
+          [cache]
+          auto_pull = true
+          dep_cones = true
+
+          [kernel]
+          engine = "standard"
+          pin_free = true
+
+          [host_effects]
+          trust = ["Mathlib.*", "Batteries.*", "Aesop.*", "Qq.*", "Plausible.*", "ProofWidgets.*"]
+
+          [unsafe]
+          allow = [
+            "PastaLean.runPyExceptUnsafe",
+            "PastaLean.pyPanicImpl",
+            "PastaLean.pyRaiseOrImpl",
+            "PastaLean.codeFromFunc",
+            "PastaLean.getCode",
+            "PastaLean.elabPyTerm",
+            "PastaLean.Refute.*",
+            "bootEnv",
+            "evalHarness",
+            "runEvalLoop",
+            "initBackend",
+            "main",
+            "_lean_main",
+          ]
+
+          [implemented_by]
+          allow = [
+            "PastaLean.runPyExcept",
+            "PastaLean.pyPanic",
+            "PastaLean.pyRaiseOr",
+            "PastaLean.Refute.*",
+            "Libraries.scipy.pyScipyOdeint",
+          ]
+          EOF
+          fi
+
+      - name: Fetch Mathlib prebuilt cache (best effort)
+        run: |
+          set -euo pipefail
+          (cd pastalean && lake exe cache get || echo "::warning::lake exe cache get skipped or failed")
+
+      - name: Restore existing PastaLean CAS bundle (best effort)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          turbo-lean --json cache pull \
+            --project-dir pastalean \
+            --repo "${{ github.repository }}" \
+            --tag "$RELEASE_TAG" \
+            --dep-cones \
+            --trust-domain trusted \
+            || echo "::warning::no existing PastaLean CAS bundle for tag ${RELEASE_TAG}"
+
+      - name: Build and audit PastaLean targets
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+          read -r -a TARGET_ARR <<< "$TARGETS"
+          turbo-lean --json build --audit --pin-free "${TARGET_ARR[@]}" --project-dir pastalean
+
+      - name: Publish PastaLean portable CAS + TLCP v1 dep-cone bundles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          turbo-lean --json cache push \
+            --project-dir pastalean \
+            --repo "${{ github.repository }}" \
+            --tag "$RELEASE_TAG" \
+            --dep-cones \
+            --keep 5 | tee "$RUNNER_TEMP/pastalean-publication.json"
+          cat "$RUNNER_TEMP/pastalean-publication.json"

@@ -571,7 +571,7 @@ fn visit_workspace_outputs(
         for extra in packages.difference(&configured) {
             let entry = cfg.manifest_packages.iter().find(|m| m.dir.canonicalize().ok().as_ref() == Some(extra));
             let dirs = entry.and_then(|m| crate::module_builder::left_out_package_output_dirs(extra, m.config_file.as_deref()));
-            let Some(dirs) = dirs.filter(|_| extra != project) else { anyhow::bail!("cannot resolve Lake output ownership for all active packages") };
+            let Some(dirs) = dirs.filter(|_| extra != project) else { anyhow::bail!("cannot resolve Lake output ownership for all active packages (left-out package `{}`)", extra.display()) };
             for dir in &dirs { check_dir(extra, dir)?; }
         }
         for pkg in all().filter(|p| p.pkg_root.starts_with(project)) {
